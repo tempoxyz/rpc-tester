@@ -22,6 +22,7 @@ use eyre::Result;
 use futures::Future;
 use serde::Serialize;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap},
     fmt::Debug,
     future::IntoFuture,
@@ -708,6 +709,9 @@ where
                     if name == "eth_createAccessList" {
                         normalize_access_list_result(&mut rpc1);
                         normalize_access_list_result(&mut rpc2);
+                    } else if matches!(name, "eth_simulateV1" | "tempo_simulateV1") {
+                        normalize_simulated_call_errors(&mut rpc1);
+                        normalize_simulated_call_errors(&mut rpc2);
                     }
 
                     if rpc1 == rpc2 {
@@ -741,11 +745,21 @@ where
     }
 }
 
-/// Canonicalizes the set-like arrays in an `eth_createAccessList` result.
+/// Canonicalizes an `eth_createAccessList` result for comparison.
 ///
 /// Access-list item and storage-key ordering does not affect execution, and clients may return
-/// equivalent lists in different orders.
+/// equivalent lists in different orders. Solidity panic revert messages in `error` are also
+/// normalized across alloy's older `Display` format and geth's format.
 fn normalize_access_list_result(value: &mut JsonValue) {
+    if let Some(error) = value.get_mut("error") {
+        if let Some(raw) = error.as_str() {
+            let normalized = normalize_panic_revert_message(raw);
+            if normalized != raw {
+                *error = JsonValue::String(normalized.into_owned());
+            }
+        }
+    }
+
     let Some(access_list) = value.get_mut("accessList").and_then(JsonValue::as_array_mut) else {
         return
     };
@@ -761,6 +775,43 @@ fn normalize_access_list_result(value: &mut JsonValue) {
             .and_then(JsonValue::as_str)
             .cmp(&b.get("address").and_then(JsonValue::as_str))
     });
+}
+
+/// Normalizes Solidity panic revert messages inside `eth_simulateV1` and `tempo_simulateV1`
+/// per-call error objects.
+fn normalize_simulated_call_errors(value: &mut JsonValue) {
+    let blocks = match value {
+        JsonValue::Array(blocks) => blocks,
+        JsonValue::Object(map) => {
+            let Some(blocks) = map.get_mut("blocks").and_then(JsonValue::as_array_mut) else {
+                return
+            };
+            blocks
+        }
+        _ => return,
+    };
+
+    for block in blocks {
+        let Some(calls) = block.get_mut("calls").and_then(JsonValue::as_array_mut) else {
+            continue
+        };
+        for call in calls {
+            let Some(error) = call.get_mut("error").and_then(JsonValue::as_object_mut) else {
+                continue
+            };
+            if error.get("code").and_then(JsonValue::as_i64) != Some(EXECUTION_REVERTED_CODE) {
+                continue
+            }
+            if let Some(message) = error.get_mut("message") {
+                if let Some(raw) = message.as_str() {
+                    let normalized = normalize_panic_revert_message(raw);
+                    if normalized != raw {
+                        *message = JsonValue::String(normalized.into_owned());
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Builds an `eth_call` request object from a transaction response's JSON, keeping a minimal
@@ -875,7 +926,7 @@ pub(crate) fn errors_match(e1: &TransportError, e2: &TransportError) -> bool {
         // the revert bytes in data, and differing revert data is genuine execution divergence.
         (Some(r1), Some(r2)) => {
             r1.code == r2.code &&
-                r1.message == r2.message &&
+                error_message(r1.code, &r1.message) == error_message(r2.code, &r2.message) &&
                 error_data(r1.data.as_deref()) == error_data(r2.data.as_deref())
         }
         _ => false,
@@ -888,6 +939,63 @@ pub(crate) fn errors_match(e1: &TransportError, e2: &TransportError) -> bool {
 /// reth since paradigmxyz/reth#28243) return `"0x"`. Both mean the same revert.
 fn error_data(data: Option<&serde_json::value::RawValue>) -> Option<&str> {
     data.map(|data| data.get()).filter(|data| *data != "\"0x\"")
+}
+
+/// JSON-RPC error code for execution reverts (`eth_call`, `eth_estimateGas`, `eth_simulateV1`).
+const EXECUTION_REVERTED_CODE: i64 = 3;
+
+/// Returns an error response's message, normalizing Solidity panic revert formatting.
+fn error_message(code: i64, message: &str) -> Cow<'_, str> {
+    if code == EXECUTION_REVERTED_CODE {
+        normalize_panic_revert_message(message)
+    } else {
+        Cow::Borrowed(message)
+    }
+}
+
+/// Normalizes pre-geth-format Solidity panic revert messages to the geth format.
+///
+/// Reth up to v2.11 formatted Solidity `Panic(uint256)` reverts with alloy's `Display` format
+/// (`"execution reverted: panic: arithmetic underflow or overflow (0x11)"`), while geth and reth
+/// since paradigmxyz/reth#28156 use geth's strings
+/// (`"execution reverted: arithmetic underflow or overflow"`). Both describe the same panic.
+fn normalize_panic_revert_message(message: &str) -> Cow<'_, str> {
+    let Some(rest) = message.strip_prefix("execution reverted: panic: ") else {
+        return Cow::Borrowed(message)
+    };
+    let canonical = match rest {
+        "generic/unspecified error (0x00)" => "execution reverted: generic panic",
+        "assertion failed (0x01)" => "execution reverted: assert(false)",
+        "arithmetic underflow or overflow (0x11)" => {
+            "execution reverted: arithmetic underflow or overflow"
+        }
+        "division or modulo by zero (0x12)" => "execution reverted: division or modulo by zero",
+        "failed to convert value into enum type (0x21)" => "execution reverted: enum overflow",
+        "storage byte array incorrectly encoded (0x22)" => {
+            "execution reverted: invalid encoded storage byte array accessed"
+        }
+        "called `.pop()` on an empty array (0x31)" => {
+            "execution reverted: out-of-bounds array access; popping on an empty array"
+        }
+        "array out-of-bounds access (0x32)" => {
+            "execution reverted: out-of-bounds access of an array or bytesN"
+        }
+        "memory allocation error (0x41)" => "execution reverted: out of memory",
+        "called an invalid internal function (0x51)" => {
+            "execution reverted: uninitialized function"
+        }
+        _ => {
+            if let Some(hex) =
+                rest.strip_prefix("unknown code (0x").and_then(|s| s.strip_suffix(')'))
+            {
+                if !hex.is_empty() && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                    return Cow::Owned(format!("execution reverted: unknown panic code: 0x{hex}"))
+                }
+            }
+            return Cow::Borrowed(message)
+        }
+    };
+    Cow::Borrowed(canonical)
 }
 
 /// Returns the oldest block `provider` still serves, at most `head`.
@@ -1356,6 +1464,101 @@ mod tests {
     }
 
     #[test]
+    fn panic_revert_messages_match_across_alloy_and_geth_formats() {
+        let panic_data =
+            "\"0x4e487b710000000000000000000000000000000000000000000000000000000000000011\"";
+        for (alloy_msg, geth_msg) in [
+            (
+                "execution reverted: panic: generic/unspecified error (0x00)",
+                "execution reverted: generic panic",
+            ),
+            (
+                "execution reverted: panic: assertion failed (0x01)",
+                "execution reverted: assert(false)",
+            ),
+            (
+                "execution reverted: panic: arithmetic underflow or overflow (0x11)",
+                "execution reverted: arithmetic underflow or overflow",
+            ),
+            (
+                "execution reverted: panic: division or modulo by zero (0x12)",
+                "execution reverted: division or modulo by zero",
+            ),
+            (
+                "execution reverted: panic: failed to convert value into enum type (0x21)",
+                "execution reverted: enum overflow",
+            ),
+            (
+                "execution reverted: panic: storage byte array incorrectly encoded (0x22)",
+                "execution reverted: invalid encoded storage byte array accessed",
+            ),
+            (
+                "execution reverted: panic: called `.pop()` on an empty array (0x31)",
+                "execution reverted: out-of-bounds array access; popping on an empty array",
+            ),
+            (
+                "execution reverted: panic: array out-of-bounds access (0x32)",
+                "execution reverted: out-of-bounds access of an array or bytesN",
+            ),
+            (
+                "execution reverted: panic: memory allocation error (0x41)",
+                "execution reverted: out of memory",
+            ),
+            (
+                "execution reverted: panic: called an invalid internal function (0x51)",
+                "execution reverted: uninitialized function",
+            ),
+            (
+                "execution reverted: panic: unknown code (0x99)",
+                "execution reverted: unknown panic code: 0x99",
+            ),
+            (
+                "execution reverted: panic: unknown code (0x5)",
+                "execution reverted: unknown panic code: 0x5",
+            ),
+        ] {
+            assert!(errors_match(
+                &error_resp_with_data(3, geth_msg, panic_data),
+                &error_resp_with_data(3, alloy_msg, panic_data),
+            ));
+            assert!(errors_match(
+                &error_resp_with_data(3, alloy_msg, panic_data),
+                &error_resp_with_data(3, geth_msg, panic_data),
+            ));
+        }
+
+        // Different panic codes still diverge.
+        assert!(!errors_match(
+            &error_resp_with_data(3, "execution reverted: assert(false)", panic_data),
+            &error_resp_with_data(
+                3,
+                "execution reverted: panic: arithmetic underflow or overflow (0x11)",
+                panic_data,
+            ),
+        ));
+
+        // Different revert data still diverges even when messages normalize identically.
+        assert!(!errors_match(
+            &error_resp_with_data(
+                3,
+                "execution reverted: arithmetic underflow or overflow",
+                panic_data,
+            ),
+            &error_resp_with_data(
+                3,
+                "execution reverted: panic: arithmetic underflow or overflow (0x11)",
+                "\"0x4e487b710000000000000000000000000000000000000000000000000000000000000001\"",
+            ),
+        ));
+
+        // Non-revert error codes are not rewritten.
+        assert!(!errors_match(
+            &error_resp(-32000, "execution reverted: assert(false)"),
+            &error_resp(-32000, "execution reverted: panic: assertion failed (0x01)"),
+        ));
+    }
+
+    #[test]
     fn transport_errors_never_agree() {
         assert!(!errors_match(
             &TransportErrorKind::backend_gone(),
@@ -1473,6 +1676,77 @@ mod tests {
 
         rpc2["gasUsed"] = json!("0x1235");
         assert_ne!(rpc1, rpc2);
+    }
+
+    #[test]
+    fn normalizes_access_list_panic_error_message() {
+        let mut rpc1 = json!({
+            "accessList": [],
+            "gasUsed": "0x5208",
+            "error": "execution reverted: arithmetic underflow or overflow"
+        });
+        let mut rpc2 = json!({
+            "accessList": [],
+            "gasUsed": "0x5208",
+            "error": "execution reverted: panic: arithmetic underflow or overflow (0x11)"
+        });
+
+        normalize_access_list_result(&mut rpc1);
+        normalize_access_list_result(&mut rpc2);
+        assert_eq!(rpc1, rpc2);
+
+        let mut other = json!({
+            "accessList": [],
+            "gasUsed": "0x5208",
+            "error": "execution reverted: assert(false)"
+        });
+        normalize_access_list_result(&mut other);
+        assert_ne!(rpc1, other);
+    }
+
+    #[test]
+    fn normalizes_simulated_call_panic_error_messages() {
+        let panic_data =
+            "0x4e487b710000000000000000000000000000000000000000000000000000000000000011";
+        let mut eth_rpc1 = json!([{
+            "calls": [{
+                "error": {
+                    "code": 3,
+                    "message": "execution reverted: arithmetic underflow or overflow",
+                    "data": panic_data,
+                }
+            }]
+        }]);
+        let mut eth_rpc2 = json!([{
+            "calls": [{
+                "error": {
+                    "code": 3,
+                    "message": "execution reverted: panic: arithmetic underflow or overflow (0x11)",
+                    "data": panic_data,
+                }
+            }]
+        }]);
+
+        normalize_simulated_call_errors(&mut eth_rpc1);
+        normalize_simulated_call_errors(&mut eth_rpc2);
+        assert_eq!(eth_rpc1, eth_rpc2);
+
+        let mut tempo_rpc1 = json!({ "blocks": eth_rpc1, "tokenMetadata": {} });
+        let mut tempo_rpc2 = json!({
+            "blocks": [{
+                "calls": [{
+                    "error": {
+                        "code": 3,
+                        "message": "execution reverted: panic: arithmetic underflow or overflow (0x11)",
+                        "data": panic_data,
+                    }
+                }]
+            }],
+            "tokenMetadata": {}
+        });
+        normalize_simulated_call_errors(&mut tempo_rpc1);
+        normalize_simulated_call_errors(&mut tempo_rpc2);
+        assert_eq!(tempo_rpc1, tempo_rpc2);
     }
 
     #[tokio::test]
