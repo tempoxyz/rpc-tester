@@ -59,7 +59,8 @@ async fn populate_chain<P: Provider<AnyNetwork>>(provider: &P) -> u64 {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn same_node_passes() {
-    let anvil = Anvil::new().try_spawn().expect("anvil must be installed");
+    // Without step tracing, anvil returns no struct logs.
+    let anvil = Anvil::new().arg("--steps-tracing").try_spawn().expect("anvil must be installed");
     let head = populate_chain(&provider(&anvil)).await;
 
     let tester = RpcTester::builder(provider(&anvil), provider(&anvil))
@@ -76,6 +77,22 @@ async fn same_node_passes() {
 
     // Sampled non-contiguous blocks, as used by historical mode.
     tester.run_blocks([0, head]).await.expect("same node must be a superset of itself");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_struct_logs_fail() {
+    let anvil = Anvil::new().try_spawn().expect("anvil must be installed");
+    populate_chain(&provider(&anvil)).await;
+
+    // The nodes agree on the empty struct logs of the contract deployment in block 2, so only the
+    // check against the opcode counts, which is limited to Tempo, finds them.
+    for use_tempo in [false, true] {
+        let tester = RpcTester::builder(provider(&anvil), provider(&anvil))
+            .with_tracing(true)
+            .with_tempo(use_tempo)
+            .build();
+        assert_eq!(tester.run_blocks([2]).await.is_err(), use_tempo);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
