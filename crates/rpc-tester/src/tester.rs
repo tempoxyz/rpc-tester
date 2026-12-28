@@ -418,10 +418,7 @@ where
                         rpc_raw!(self, ots_getTransactionError, JsonValue, (tx_hash,)),
                     ];
                     tests.extend(tx_hash_calls);
-
-                    if self.use_tempo && self.use_tracing {
-                        tests.push(Box::pin(self.test_struct_log_count(tx_hash)));
-                    }
+                    tests.push(Box::pin(self.test_struct_log_count(tx_hash)));
                 }
 
                 if !self.skip_extended_eth {
@@ -754,9 +751,14 @@ where
     /// Checks that `rpc1` returns a struct log for every opcode the transaction runs, as counted by
     /// `trace_transactionOpcodeGas`.
     ///
-    /// Tempo has a single client, so comparing two nodes misses opcodes that both leave out. The
-    /// transaction is skipped if the node rejects either request.
+    /// Only Tempo needs this: it has a single client, so comparing two nodes misses opcodes that
+    /// both leave out. The transaction is skipped if the node rejects either request.
     async fn test_struct_log_count(&self, tx_hash: B256) -> (MethodName, Result<(), TestError>) {
+        let name = "struct log count".to_string();
+        if !self.use_tempo || !self.use_tracing {
+            return (name, Ok(()));
+        }
+
         let counts = async {
             self.apply_rate_limit().await;
             let opcode_gas = self
@@ -797,7 +799,7 @@ where
             Err(err) => Err(TestError::Rpc1Err(format!("rpc1: {err:?}"))),
         };
 
-        ("struct log count".to_string(), result)
+        (name, result)
     }
 }
 
@@ -1938,7 +1940,7 @@ mod tests {
                 "returnValue": "0x",
                 "structLogs": vec![step.clone(); steps],
             }));
-            let tester = mocked_tester(rpc1, Asserter::new());
+            let tester = mocked_tester(rpc1, Asserter::new()).with_tempo(true).build();
             let (_, result) = tester.test_struct_log_count(B256::ZERO).await;
             assert_eq!(result.is_ok(), complete, "{steps} struct logs");
         }
@@ -1953,12 +1955,25 @@ mod tests {
         let no_method = Asserter::new();
         no_method.push_failure_msg("Method not found");
         for rpc1 in [no_opcodes, no_method] {
-            let tester = mocked_tester(rpc1, Asserter::new());
+            let tester = mocked_tester(rpc1, Asserter::new()).with_tempo(true).build();
             assert!(tester.test_struct_log_count(B256::ZERO).await.1.is_ok());
         }
     }
 
-    fn mocked_tester(rpc1: Asserter, rpc2: Asserter) -> RpcTester<RootProvider<AnyNetwork>> {
+    #[tokio::test]
+    async fn struct_log_count_needs_tempo_and_tracing() {
+        // No responses are mocked, so the check fails as soon as it sends a request.
+        for (use_tempo, use_tracing) in [(false, true), (true, false), (true, true)] {
+            let tester = mocked_tester(Asserter::new(), Asserter::new())
+                .with_tempo(use_tempo)
+                .with_tracing(use_tracing)
+                .build();
+            let (_, result) = tester.test_struct_log_count(B256::ZERO).await;
+            assert_eq!(result.is_err(), use_tempo && use_tracing);
+        }
+    }
+
+    fn mocked_tester(rpc1: Asserter, rpc2: Asserter) -> RpcTesterBuilder<RootProvider<AnyNetwork>> {
         let [rpc1, rpc2] = [rpc1, rpc2].map(|responses| {
             ProviderBuilder::new()
                 .network::<AnyNetwork>()
@@ -1966,7 +1981,7 @@ mod tests {
                 .root()
                 .clone()
         });
-        RpcTester::builder(rpc1, rpc2).with_tracing(true).build()
+        RpcTester::builder(rpc1, rpc2).with_tracing(true)
     }
 
     async fn compare_trace_responses(rpc1: JsonValue, rpc2: JsonValue) -> Result<(), TestError> {
@@ -1974,7 +1989,7 @@ mod tests {
         responses1.push_success(&rpc1);
         let responses2 = Asserter::new();
         responses2.push_success(&rpc2);
-        let tester = mocked_tester(responses1, responses2);
+        let tester = mocked_tester(responses1, responses2).build();
 
         // The raw-request macro needs the concrete provider type in scope.
         type P = RootProvider<AnyNetwork>;
