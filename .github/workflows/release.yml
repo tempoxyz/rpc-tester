@@ -76,3 +76,42 @@ jobs:
           subject-name: ghcr.io/tempoxyz/rpc-tester
           subject-digest: ${{ steps.build-tagged.outputs.digest || steps.build-commit.outputs.digest }}
           push-to-registry: true
+
+      - name: Request Docker Hub token
+        if: github.ref == 'refs/heads/main' && startsWith(github.workflow_ref, 'tempoxyz/rpc-tester/.github/workflows/release.yml@')
+        id: docker-sts
+        uses: tempoxyz/gh-actions/actions/docker-sts@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
+        with:
+          policy: release
+          ttl: 15m
+
+      - name: Login to Docker Hub
+        if: github.ref == 'refs/heads/main' && startsWith(github.workflow_ref, 'tempoxyz/rpc-tester/.github/workflows/release.yml@')
+        uses: tempoxyz/gh-actions/vendor/docker/login-action@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
+        with:
+          username: tempoxyz
+          password: ${{ steps.docker-sts.outputs.token }}
+
+      - name: Copy published image to Docker Hub
+        if: github.ref == 'refs/heads/main' && startsWith(github.workflow_ref, 'tempoxyz/rpc-tester/.github/workflows/release.yml@')
+        id: dockerhub
+        env:
+          DIGEST: ${{ steps.build-tagged.outputs.digest || steps.build-commit.outputs.digest }}
+          SHA_SHORT: ${{ steps.vars.outputs.sha_short }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create --prefer-index=false \
+            --tag "docker.io/tempoxyz/rpc-tester:latest" \
+            --tag "docker.io/tempoxyz/rpc-tester:${SHA_SHORT}" \
+            "ghcr.io/tempoxyz/rpc-tester@${DIGEST}"
+          resolved=$(docker buildx imagetools inspect --format '{{json .Manifest.Digest}}' "docker.io/tempoxyz/rpc-tester@${DIGEST}" | jq -er '.')
+          [[ "$resolved" == "$DIGEST" ]]
+          echo "digest=$resolved" >> "$GITHUB_OUTPUT"
+
+      - name: Attest Docker Hub image
+        if: github.ref == 'refs/heads/main' && startsWith(github.workflow_ref, 'tempoxyz/rpc-tester/.github/workflows/release.yml@')
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: index.docker.io/tempoxyz/rpc-tester
+          subject-digest: ${{ steps.dockerhub.outputs.digest }}
+          push-to-registry: true
