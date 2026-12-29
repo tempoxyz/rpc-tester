@@ -39,6 +39,10 @@ Note that the deep samples query state and replay transactions at historical blo
 assumes both nodes serve full historical state (archive). Also, `--num-blocks` values of 128 or
 more make the tip range swallow the near-history window, dropping those samples.
 
+With `--use-tempo` and `--use-tracing`, rpc1 must also return a struct log for every opcode that
+`trace_transactionOpcodeGas` counts. Tempo has a single client, so comparing two nodes cannot find
+steps that both leave out.
+
 With `--ws1` and `--ws2`, `eth_subscribe` streams are checked over WebSocket after the HTTP
 suites. `newHeads`, `logs` and `transactionReceipts` are collected for the next `--num-blocks`
 blocks on both nodes: heads must extend each other in block order, logs and receipts must arrive

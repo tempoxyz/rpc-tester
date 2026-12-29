@@ -59,7 +59,8 @@ async fn populate_chain<P: Provider<AnyNetwork>>(provider: &P) -> u64 {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn same_node_passes() {
-    let anvil = Anvil::new().try_spawn().expect("anvil must be installed");
+    // Anvil before v1.11 returns no struct logs without step tracing.
+    let anvil = Anvil::new().arg("--steps-tracing").try_spawn().expect("anvil must be installed");
     let head = populate_chain(&provider(&anvil)).await;
 
     let tester = RpcTester::builder(provider(&anvil), provider(&anvil))
